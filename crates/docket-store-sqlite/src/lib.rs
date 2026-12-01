@@ -164,8 +164,14 @@ impl ItemStore for SqliteStore {
     }
 
     fn get(&self, id: &str) -> Result<Option<Item>, StoreError> {
-        let connection = self.connection()?;
-        load_item(&connection, id)
+        let mut connection = self.connection()?;
+        // Keep the item row and decision log on the same WAL snapshot.
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(backend)?;
+        let item = load_item(&transaction, id)?;
+        transaction.commit().map_err(backend)?;
+        Ok(item)
     }
 
     fn list(
@@ -173,11 +179,14 @@ impl ItemStore for SqliteStore {
         status: Option<ItemStatus>,
         source: Option<&str>,
     ) -> Result<Vec<Item>, StoreError> {
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(backend)?;
         let status = status.map(|value| value.as_str().to_string());
         let source = source.map(str::to_string);
         let ids = {
-            let mut statement = connection
+            let mut statement = transaction
                 .prepare(
                     "SELECT id FROM items
                      WHERE (?1 IS NULL OR status = ?1)
@@ -191,12 +200,14 @@ impl ItemStore for SqliteStore {
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(backend)?
         };
-        ids.iter()
-            .map(|id| {
-                load_item(&connection, id)?
-                    .ok_or_else(|| backend("listed item disappeared while reading the ledger"))
-            })
-            .collect()
+        let mut items = Vec::with_capacity(ids.len());
+        for id in ids {
+            let item = load_item(&transaction, &id)?
+                .ok_or_else(|| backend("listed item disappeared while reading the ledger"))?;
+            items.push(item);
+        }
+        transaction.commit().map_err(backend)?;
+        Ok(items)
     }
 
     fn record_decision(
@@ -333,6 +344,7 @@ fn backend(error: impl std::fmt::Display) -> StoreError {
 mod tests {
     use super::*;
     use docket_core::InMemoryStore;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::tempdir;
@@ -413,6 +425,76 @@ mod tests {
         let directory = tempdir().expect("isolated data directory");
         let store = SqliteStore::open(directory.path()).expect("open store");
         assert_store_contract(&store);
+    }
+
+    fn assert_read_snapshot(
+        table: &'static str,
+        column: &'static str,
+        read: impl FnOnce(&SqliteStore, &Item) -> Option<Item>,
+    ) {
+        let directory = tempdir().expect("isolated data directory");
+        let reader = SqliteStore::open(directory.path()).expect("open reader");
+        let writer = SqliteStore::open(directory.path()).expect("open independent writer");
+        let before = reader
+            .create(
+                "fixture",
+                "snapshot test",
+                "context",
+                "inspect",
+                &descriptor(),
+            )
+            .expect("create item");
+        let id = before.id.clone();
+        let (committed, result) = std::sync::mpsc::channel();
+        let mut writer = Some(writer);
+
+        // Interleave a real commit between SELECTs without relying on thread timing.
+        reader
+            .connection()
+            .expect("reader connection")
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if !matches!(context.action, AuthAction::Read { table_name, column_name }
+                    if (table_name, column_name) == (table, column))
+                {
+                    return Authorization::Allow;
+                }
+                if let Some(writer) = writer.take() {
+                    let updated = writer.record_decision(
+                        &id,
+                        entry("2026-11-26T00:00:00Z", "fixture", "approve"),
+                        ItemStatus::Dispatched,
+                    );
+                    let _ = committed.send(updated);
+                }
+                Authorization::Allow
+            }))
+            .expect("install interleaving hook");
+
+        let observed = read(&reader, &before);
+        let after = result
+            .try_recv()
+            .expect("writer ran during the read")
+            .expect("independent writer committed during the read");
+        assert_eq!(observed, Some(before));
+        assert_eq!(reader.get(&after.id).expect("next read"), Some(after));
+    }
+
+    #[test]
+    fn get_reads_status_and_history_from_one_snapshot() {
+        assert_read_snapshot("decision_log", "decision", |store, item| {
+            store.get(&item.id).expect("get item")
+        });
+    }
+
+    #[test]
+    fn list_reads_filter_and_items_from_one_snapshot() {
+        assert_read_snapshot("items", "action_params_json", |store, _| {
+            let mut items = store
+                .list(Some(ItemStatus::Pending), None)
+                .expect("list pending items");
+            assert_eq!(items.len(), 1);
+            items.pop()
+        });
     }
 
     #[test]
