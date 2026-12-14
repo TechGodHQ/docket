@@ -18,6 +18,9 @@ export type JsonValue =
 /** Opaque domain model `DocketInfo`; refine this alias in the consumer. */
 export type DocketInfo = Record<string, unknown>;
 
+/** Opaque domain model `DocketStats`; refine this alias in the consumer. */
+export type DocketStats = Record<string, unknown>;
+
 /** Opaque domain model `Item`; refine this alias in the consumer. */
 export type Item = Record<string, unknown>;
 
@@ -51,10 +54,19 @@ export interface DocketInfoParams {
 /** Result type declared as `DocketInfo`. */
 export type DocketInfoResult = DocketInfo;
 
+/** Ledger totals with counts grouped by lifecycle status and producing source. */
+export interface StatsParams {
+}
+
+/** Result type declared as `DocketStats`. */
+export type StatsResult = DocketStats;
+
 /** Ledger items, optionally filtered by status and source. */
 export interface ListItemsParams {
   status?: string;
   source?: string;
+  cursor?: string;
+  limit?: number;
 }
 
 /** Result type declared as `Vec<Item>`. */
@@ -82,6 +94,15 @@ export interface CreateItemParams {
 
 /** Result type declared as `Item`. */
 export type CreateItemResult = Item;
+
+/** Bulk-append pending items for producers. Every item must carry injected context, a recommendation, and a declarative action descriptor; any producer-law violation rejects the batch before any write (design law 2).
+ */
+export interface CreateItemsParams {
+  items: Array<{ action_descriptor: { operation: string; params: unknown; target: string }; context: string; recommendation: string; source: string; title: string }>;
+}
+
+/** Result type declared as `Vec<Item>`. */
+export type CreateItemsResult = Array<Item>;
 
 /** Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).
  */
@@ -116,6 +137,14 @@ export class DocketClient {
     });
   }
 
+  /** Ledger totals with counts grouped by lifecycle status and producing source. */
+  async stats(): Promise<StatsResult> {
+    const url = this.makeUrl("/stats");
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
   /** Ledger items, optionally filtered by status and source. */
   async listItems(params: ListItemsParams = {}): Promise<ListItemsResult> {
     const url = this.makeUrl("/items");
@@ -124,6 +153,12 @@ export class DocketClient {
     }
     if (params.source !== undefined) {
       url.searchParams.set("source", String(params.source));
+    }
+    if (params.cursor !== undefined) {
+      url.searchParams.set("cursor", String(params.cursor));
+    }
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
     }
     return this.request(url, {
       method: "GET",
@@ -165,6 +200,18 @@ export class DocketClient {
     }
     return this.request(url, {
       method: "POST",
+    });
+  }
+
+  /** Bulk-append pending items for producers. Every item must carry injected context, a recommendation, and a declarative action descriptor; any producer-law violation rejects the batch before any write (design law 2).
+ */
+  async createItems(params: CreateItemsParams): Promise<CreateItemsResult> {
+    const url = this.makeUrl("/items/bulk");
+    return this.request(url, {
+      method: "POST",
+      body: JSON.stringify({
+        "items": params.items,
+      }),
     });
   }
 

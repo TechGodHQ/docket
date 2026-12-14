@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 pub enum GeneratedCommand {
     /// Report the docket service identity and its role invariant.
     DocketInfo(DocketInfoArgs),
+    /// Ledger totals with counts grouped by lifecycle status and producing source.
+    Stats(StatsArgs),
     /// Ledger items, optionally filtered by status and source.
     ListItems(ListItemsArgs),
     /// One ledger item by id, including its full decision log.
     GetItem(GetItemArgs),
     /// Append a new pending item. The producer boundary enforces design law (b): items must carry injected context, a recommendation, and a declarative action descriptor, or the create is rejected as a producer bug.
     CreateItem(CreateItemArgs),
+    /// Bulk-append pending items for producers. Every item must carry injected context, a recommendation, and a declarative action descriptor; any producer-law violation rejects the batch before any write (design law 2).
+    CreateItems(CreateItemsArgs),
     /// Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).
     RecordDecision(RecordDecisionArgs),
 }
@@ -22,9 +26,11 @@ impl GeneratedCommand {
     pub const fn operation_name(&self) -> &'static str {
         match self {
             Self::DocketInfo(_) => "docket_info",
+            Self::Stats(_) => "stats",
             Self::ListItems(_) => "list_items",
             Self::GetItem(_) => "get_item",
             Self::CreateItem(_) => "create_item",
+            Self::CreateItems(_) => "create_items",
             Self::RecordDecision(_) => "record_decision",
         }
     }
@@ -32,9 +38,11 @@ impl GeneratedCommand {
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
             Self::DocketInfo(_args) => serde_json::json!({}),
-            Self::ListItems(args) => serde_json::json!({"status": args.status.clone(), "source": args.source.clone()}),
+            Self::Stats(_args) => serde_json::json!({}),
+            Self::ListItems(args) => serde_json::json!({"status": args.status.clone(), "source": args.source.clone(), "cursor": args.cursor.clone(), "limit": args.limit.clone()}),
             Self::GetItem(args) => serde_json::json!({"id": args.id.clone()}),
             Self::CreateItem(args) => serde_json::json!({"source": args.source.clone(), "title": args.title.clone(), "context": args.context.clone(), "recommendation": args.recommendation.clone(), "action_target": args.action_target.clone(), "action_operation": args.action_operation.clone(), "action_params": args.action_params.clone()}),
+            Self::CreateItems(args) => serde_json::json!({"items": args.items.clone().unwrap_or_default()}),
             Self::RecordDecision(args) => serde_json::json!({"id": args.id.clone(), "actor": args.actor.clone(), "decision": args.decision.clone(), "note": args.note.clone(), "new_status": args.new_status.clone()}),
         }
     }
@@ -45,6 +53,10 @@ pub struct DocketInfoArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct StatsArgs {
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
 pub struct ListItemsArgs {
     /// Filter by lifecycle status (pending, dispatched, dismissed).
     #[arg(long)]
@@ -52,6 +64,12 @@ pub struct ListItemsArgs {
     /// Filter by producing source (e.g. plane, telegram, inbox).
     #[arg(long)]
     pub source: Option<String>,
+    /// Item ID cursor; returns items after this id in ascending id order.
+    #[arg(long)]
+    pub cursor: Option<String>,
+    /// Maximum number of items to return after the cursor.
+    #[arg(long)]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -83,6 +101,13 @@ pub struct CreateItemArgs {
     /// JSON object of pass-through parameters for the target worker.
     #[arg(long)]
     pub action_params: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct CreateItemsArgs {
+    /// Array of decision-ready items to append.
+    #[arg(long = "item", action = clap::ArgAction::Append, required = true)]
+    pub items: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]

@@ -9,11 +9,16 @@
       "source": "query",
       "title": "query"
     },
+    "create_items": {
+      "items": "body"
+    },
     "docket_info": {},
     "get_item": {
       "id": "path"
     },
     "list_items": {
+      "cursor": "query",
+      "limit": "query",
       "source": "query",
       "status": "query"
     },
@@ -23,7 +28,8 @@
       "id": "path",
       "new_status": "query",
       "note": "query"
-    }
+    },
+    "stats": {}
   },
   "tools": [
     {
@@ -37,10 +43,28 @@
       "name": "docket_info"
     },
     {
+      "description": "Ledger totals with counts grouped by lifecycle status and producing source.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "stats"
+    },
+    {
       "description": "Ledger items, optionally filtered by status and source.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "Item ID cursor; returns items after this id in ascending id order.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum number of items to return after the cursor.",
+            "type": "integer"
+          },
           "source": {
             "description": "Filter by producing source (e.g. plane, telegram, inbox).",
             "type": "string"
@@ -117,6 +141,67 @@
         "type": "object"
       },
       "name": "create_item"
+    },
+    {
+      "description": "Bulk-append pending items for producers. Every item must carry injected context, a recommendation, and a declarative action descriptor; any producer-law violation rejects the batch before any write (design law 2).\n",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "description": "Array of decision-ready items to append.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action_descriptor": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operation": {
+                      "type": "string"
+                    },
+                    "params": {},
+                    "target": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "target",
+                    "operation",
+                    "params"
+                  ],
+                  "type": "object"
+                },
+                "context": {
+                  "type": "string"
+                },
+                "recommendation": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "title",
+                "context",
+                "recommendation",
+                "action_descriptor"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "name": "create_items"
     },
     {
       "description": "Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).\n",

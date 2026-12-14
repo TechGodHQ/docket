@@ -11,4 +11,7 @@ pub mod types;
 
 pub use config::DocketConfig;
 pub use store::{InMemoryStore, ItemStore, StoreError};
-pub use types::{ActionDescriptor, DecisionLogEntry, DocketInfo, Item, ItemStatus, ProducerError};
+pub use types::{
+    validate_item, ActionDescriptor, DecisionLogEntry, DocketInfo, DocketStats, Item, ItemStatus,
+    NewItem, ProducerError,
+};

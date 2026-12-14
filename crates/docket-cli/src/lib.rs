@@ -6,6 +6,7 @@
 //! in CI. Every generated surface funnels into one dispatch:
 //! [`execute_operation`].
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use clap::Parser;
 use docket_core::{
-    ActionDescriptor, DecisionLogEntry, DocketConfig, DocketInfo, ItemStatus, ItemStore, StoreError,
+    validate_item, ActionDescriptor, DecisionLogEntry, DocketConfig, DocketInfo, DocketStats,
+    ItemStatus, ItemStore, NewItem, StoreError,
 };
 use docket_store_sqlite::SqliteStore;
 use serde_json::Value;
@@ -143,16 +145,55 @@ pub async fn execute_operation(
             };
             serde_json::to_value(info).map_err(|e| bad_request(format!("serialize failed: {e}")))
         }
+        "stats" => {
+            let items = state.store.list(None, None).map_err(store_error)?;
+            let mut by_status: BTreeMap<String, u64> = [
+                ItemStatus::Pending,
+                ItemStatus::Dispatched,
+                ItemStatus::Dismissed,
+            ]
+            .into_iter()
+            .map(|status| (status.as_str().to_string(), 0))
+            .collect();
+            let mut by_source: BTreeMap<String, u64> = BTreeMap::new();
+            for item in &items {
+                *by_status
+                    .entry(item.status.as_str().to_string())
+                    .or_insert(0) += 1;
+                *by_source.entry(item.source.clone()).or_insert(0) += 1;
+            }
+            let stats = DocketStats {
+                total: items.len() as u64,
+                by_status,
+                by_source,
+            };
+            serde_json::to_value(stats).map_err(|e| bad_request(format!("serialize failed: {e}")))
+        }
         "list_items" => {
             let status = match query_opt(&input, "status") {
                 Some(raw) => Some(parse_status(&raw)?),
                 None => None,
             };
             let source = query_opt(&input, "source");
-            let items = state
+            let cursor = query_opt(&input, "cursor");
+            let limit = match query_opt(&input, "limit") {
+                Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+                    bad_request(format!(
+                        "invalid limit '{raw}'; expected a non-negative integer"
+                    ))
+                })?),
+                None => None,
+            };
+            let mut items = state
                 .store
                 .list(status, source.as_deref())
                 .map_err(store_error)?;
+            if let Some(cursor) = cursor.as_deref() {
+                items.retain(|item| item.id.as_str() > cursor);
+            }
+            if let Some(limit) = limit {
+                items.truncate(limit);
+            }
             serde_json::to_value(items).map_err(|e| bad_request(format!("serialize failed: {e}")))
         }
         "get_item" => {
@@ -181,6 +222,62 @@ pub async fn execute_operation(
                 .create(&source, &title, &context, &recommendation, &action)
                 .map_err(store_error)?;
             serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+        }
+        "create_items" => {
+            let raw_items = input
+                .body
+                .get("items")
+                .cloned()
+                .ok_or_else(|| bad_request("missing body parameter: items".to_string()))?;
+            let entries = match raw_items {
+                Value::Array(entries) => entries,
+                _ => {
+                    return Err(bad_request(
+                        "body parameter items must be an array".to_string(),
+                    ));
+                }
+            };
+            if entries.is_empty() {
+                return Err(bad_request(
+                    "body parameter items must contain at least one item".to_string(),
+                ));
+            }
+            let mut incoming = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.into_iter().enumerate() {
+                let parsed: NewItem = match entry {
+                    Value::String(raw) => serde_json::from_str(&raw)
+                        .map_err(|error| bad_request(format!("invalid item[{index}]: {error}")))?,
+                    other => serde_json::from_value(other)
+                        .map_err(|error| bad_request(format!("invalid item[{index}]: {error}")))?,
+                };
+                incoming.push(parsed);
+            }
+            // Validate the whole batch before any write so a producer bug
+            // cannot leave a partially appended batch in the ledger.
+            for (index, item) in incoming.iter().enumerate() {
+                validate_item(
+                    &item.context,
+                    &item.recommendation,
+                    Some(&item.action_descriptor),
+                )
+                .map_err(|error| bad_request(format!("invalid item[{index}]: {error}")))?;
+            }
+            let mut created = Vec::with_capacity(incoming.len());
+            for item in incoming {
+                created.push(
+                    state
+                        .store
+                        .create(
+                            &item.source,
+                            &item.title,
+                            &item.context,
+                            &item.recommendation,
+                            &item.action_descriptor,
+                        )
+                        .map_err(store_error)?,
+                );
+            }
+            serde_json::to_value(created).map_err(|e| bad_request(format!("serialize failed: {e}")))
         }
         "record_decision" => {
             let id = path_str(&input, "id")?;
@@ -311,34 +408,28 @@ pub async fn run_cli() -> anyhow::Result<()> {
 
     let operation = cli.command.operation_name();
     let params = cli.command.parameters_json();
-    let string_params: std::collections::BTreeMap<String, String> = params
+    let mut query_map: BTreeMap<String, String> = params
         .as_object()
         .map(|o| {
             o.iter()
-                .filter(|(_, v)| v.is_string())
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .filter(|(_, v)| v.is_string() || v.is_number() || v.is_boolean())
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_string),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let path_params: std::collections::BTreeMap<String, String> = params
-        .as_object()
-        .map(|o| {
-            o.iter()
-                .filter(|(k, v)| !v.is_string() && string_params.contains_key(k.as_str()))
-                .map(|(k, _)| (k.clone(), String::new()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut path_map = std::collections::BTreeMap::new();
-    let mut query_map = string_params;
+    let mut path_map = BTreeMap::new();
     if let Some(v) = query_map.remove("id") {
         path_map.insert("id".to_string(), v);
     }
-    let _ = path_params;
     let input = generated::GeneratedOperationInput {
         path: path_map,
         query: query_map,
-        body: Value::Null,
+        body: params.clone(),
     };
 
     let value = execute_operation(&state, operation, input)
@@ -412,6 +503,31 @@ mod tests {
         .await
         .expect("create");
         value["id"].as_str().expect("id").to_string()
+    }
+
+    fn input_with_body(query: &[(&str, &str)], body: Value) -> generated::GeneratedOperationInput {
+        generated::GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body,
+        }
+    }
+
+    fn new_item(source: &str, title: &str) -> Value {
+        serde_json::json!({
+            "source": source,
+            "title": title,
+            "context": "synthetic context",
+            "recommendation": "inspect",
+            "action_descriptor": {
+                "target": "hermes-coding",
+                "operation": "inspect_fixture",
+                "params": { "fixture": title }
+            }
+        })
     }
 
     #[tokio::test]
@@ -508,6 +624,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stats_counts_by_status_and_source() {
+        let st = state();
+        let plane_id = seed(&st).await;
+        execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "telegram"),
+                    ("title", "second"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "comms"),
+                    ("action_operation", "send_email"),
+                ],
+            ),
+        )
+        .await
+        .expect("create second");
+        execute_operation(
+            &st,
+            "record_decision",
+            input(
+                &[("id", &plane_id)],
+                &[("actor", "shiv"), ("decision", "approve")],
+            ),
+        )
+        .await
+        .expect("decide");
+
+        let stats = execute_operation(&st, "stats", input(&[], &[]))
+            .await
+            .expect("stats");
+        assert_eq!(stats["total"], 2);
+        assert_eq!(stats["by_status"]["pending"], 1);
+        assert_eq!(stats["by_status"]["dispatched"], 1);
+        assert_eq!(stats["by_status"]["dismissed"], 0);
+        assert_eq!(stats["by_source"]["plane"], 1);
+        assert_eq!(stats["by_source"]["telegram"], 1);
+    }
+
+    #[tokio::test]
+    async fn list_items_supports_cursor_and_limit() {
+        let st = state();
+        for _ in 0..3 {
+            seed(&st).await;
+        }
+        let first_page = execute_operation(&st, "list_items", input(&[], &[("limit", "2")]))
+            .await
+            .expect("first page");
+        let first_ids: Vec<&str> = first_page
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(first_ids, vec!["dkt-000001", "dkt-000002"]);
+
+        let second_page = execute_operation(
+            &st,
+            "list_items",
+            input(&[], &[("cursor", "dkt-000002"), ("limit", "2")]),
+        )
+        .await
+        .expect("second page");
+        let second_ids: Vec<&str> = second_page
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(second_ids, vec!["dkt-000003"]);
+    }
+
+    #[tokio::test]
+    async fn create_items_appends_the_whole_valid_batch() {
+        let st = state();
+        let body = serde_json::json!({
+            "items": [new_item("plane", "one"), new_item("telegram", "two")]
+        });
+        let created = execute_operation(&st, "create_items", input_with_body(&[], body))
+            .await
+            .expect("bulk create");
+        let created = created.as_array().expect("array");
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0]["id"], "dkt-000001");
+        assert_eq!(created[0]["source"], "plane");
+        assert_eq!(created[1]["id"], "dkt-000002");
+        assert_eq!(created[1]["status"], "pending");
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn create_items_rejects_invalid_batch_before_any_write() {
+        let st = state();
+        let mut invalid = new_item("plane", "bad");
+        invalid["context"] = serde_json::json!("  ");
+        let body = serde_json::json!({
+            "items": [new_item("plane", "good"), invalid]
+        });
+        let err = execute_operation(&st, "create_items", input_with_body(&[], body))
+            .await
+            .expect_err("invalid batch must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("no injected context"));
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_items_accepts_cli_json_string_entries() {
+        let st = state();
+        let item = serde_json::to_string(&new_item("plane", "cli item")).expect("serialize");
+        let body = serde_json::json!({ "items": [item] });
+        let created = execute_operation(&st, "create_items", input_with_body(&[], body))
+            .await
+            .expect("bulk create");
+        assert_eq!(created.as_array().expect("array").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_limit_is_bad_request() {
+        let err = execute_operation(&state(), "list_items", input(&[], &[("limit", "abc")]))
+            .await
+            .expect_err("invalid limit must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn unknown_status_is_bad_request() {
         let err = execute_operation(&state(), "list_items", input(&[], &[("status", "nope")]))
             .await
@@ -526,6 +777,8 @@ mod tests {
     #[test]
     fn generated_mcp_manifest_is_embedded() {
         assert!(GENERATED_MCP_JSON.contains("create_item"));
+        assert!(GENERATED_MCP_JSON.contains("create_items"));
+        assert!(GENERATED_MCP_JSON.contains("stats"));
     }
 
     #[test]

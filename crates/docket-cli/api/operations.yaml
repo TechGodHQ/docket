@@ -9,6 +9,14 @@ operations:
     read: true
     output_type: DocketInfo
 
+  - name: stats
+    description: Ledger totals with counts grouped by lifecycle status and producing source.
+    method: GET
+    path: /stats
+    read: true
+    output_type: DocketStats
+    parameters: []
+
   - name: list_items
     description: Ledger items, optionally filtered by status and source.
     method: GET
@@ -24,6 +32,16 @@ operations:
       - name: source
         description: Filter by producing source (e.g. plane, telegram, inbox).
         type: string
+        required: false
+        location: query
+      - name: cursor
+        description: Item ID cursor; returns items after this id in ascending id order.
+        type: string
+        required: false
+        location: query
+      - name: limit
+        description: Maximum number of items to return after the cursor.
+        type: u32
         required: false
         location: query
 
@@ -86,6 +104,51 @@ operations:
         type: string
         required: false
         location: query
+
+  - name: create_items
+    description: >
+      Bulk-append pending items for producers. Every item must carry injected
+      context, a recommendation, and a declarative action descriptor; any
+      producer-law violation rejects the batch before any write (design law 2).
+    method: POST
+    path: /items/bulk
+    read: false
+    output_type: Vec<Item>
+    parameters:
+      - name: items
+        description: Array of decision-ready items to append.
+        type: json
+        required: true
+        location: body
+        schema:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [source, title, context, recommendation, action_descriptor]
+            properties:
+              source:
+                type: string
+              title:
+                type: string
+              context:
+                type: string
+              recommendation:
+                type: string
+              action_descriptor:
+                type: object
+                required: [target, operation, params]
+                properties:
+                  target:
+                    type: string
+                  operation:
+                    type: string
+                  params: {}
+                additionalProperties: false
+            additionalProperties: false
+        cli:
+          flag: item
+          multiple: true
 
   - name: record_decision
     description: >
