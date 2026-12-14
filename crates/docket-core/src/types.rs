@@ -7,6 +7,7 @@
 //! and throughput-per-minute-of-Shiv's-attention is the product.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A declarative instruction for an existing worker. Docket never
 /// executes this itself (design law (a)): dispatch layers read it and
@@ -91,6 +92,35 @@ pub struct DocketInfo {
     pub version: &'static str,
     /// The invariant, stated.
     pub role: &'static str,
+}
+
+/// Aggregate ledger counts for the `stats` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocketStats {
+    /// Total number of ledger items.
+    pub total: u64,
+    /// Counts keyed by lifecycle status (`pending`, `dispatched`, `dismissed`).
+    pub by_status: BTreeMap<String, u64>,
+    /// Counts keyed by producing source.
+    pub by_source: BTreeMap<String, u64>,
+}
+
+/// Producer-supplied payload for the bulk `create_items` operation.
+///
+/// One [`NewItem`] is the decision-ready half of an [`Item`]: the store
+/// assigns the id, status, and empty decision log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewItem {
+    /// Producing source (e.g. "plane", "telegram", "inbox").
+    pub source: String,
+    /// One-line summary.
+    pub title: String,
+    /// Injected context the decider needs — markdown (design law (b)).
+    pub context: String,
+    /// The recommended action, stated plainly (design law (b)).
+    pub recommendation: String,
+    /// Declarative dispatch instruction (design law (a)).
+    pub action_descriptor: ActionDescriptor,
 }
 
 /// Rejection reasons for producer-boundary validation (design law (b)).

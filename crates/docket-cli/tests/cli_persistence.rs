@@ -61,3 +61,36 @@ fn cli_reopens_the_same_isolated_sqlite_ledger_and_honors_data_dir_override() {
     );
     assert_eq!(reopened["context"], "synthetic context only");
 }
+
+#[test]
+fn cli_bulk_cursor_and_stats_surface_the_durable_ledger() {
+    let directory = tempdir().expect("isolated fixture home");
+    let alpha = r#"{"source":"plane","title":"alpha","context":"synthetic context","recommendation":"inspect","action_descriptor":{"target":"hermes-coding","operation":"inspect_fixture","params":{}}}"#;
+    let beta = r#"{"source":"telegram","title":"beta","context":"synthetic context","recommendation":"inspect","action_descriptor":{"target":"comms","operation":"send_email","params":{"fixture":true}}}"#;
+    let created = output_json(&run_cli(
+        directory.path(),
+        &["create-items", "--item", alpha, "--item", beta],
+    ));
+    let created = created.as_array().expect("created array");
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0]["id"], "dkt-000001");
+    assert_eq!(created[1]["source"], "telegram");
+
+    let first_page = output_json(&run_cli(directory.path(), &["list-items", "--limit", "1"]));
+    let first_page = first_page.as_array().expect("first page array");
+    assert_eq!(first_page.len(), 1);
+    let cursor = first_page[0]["id"].as_str().expect("cursor id");
+    let second_page = output_json(&run_cli(
+        directory.path(),
+        &["list-items", "--cursor", cursor, "--limit", "1"],
+    ));
+    let second_page = second_page.as_array().expect("second page array");
+    assert_eq!(second_page.len(), 1);
+    assert_eq!(second_page[0]["id"], "dkt-000002");
+
+    let stats = output_json(&run_cli(directory.path(), &["stats"]));
+    assert_eq!(stats["total"], 2);
+    assert_eq!(stats["by_status"]["pending"], 2);
+    assert_eq!(stats["by_source"]["plane"], 1);
+    assert_eq!(stats["by_source"]["telegram"], 1);
+}

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use axum::{extract::{State, Path, Query}, response::Response, routing::{get, post}, Router};
+use axum::Json;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,18 +23,22 @@ pub struct GeneratedOperationInput {
 
 pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "docket_info", method: "GET", path: "/docket" },
+    GeneratedRoute { name: "stats", method: "GET", path: "/stats" },
     GeneratedRoute { name: "list_items", method: "GET", path: "/items" },
     GeneratedRoute { name: "get_item", method: "GET", path: "/items/{id}" },
     GeneratedRoute { name: "create_item", method: "POST", path: "/items" },
+    GeneratedRoute { name: "create_items", method: "POST", path: "/items/bulk" },
     GeneratedRoute { name: "record_decision", method: "POST", path: "/items/{id}/decision" },
 ];
 
 pub fn generated_router() -> Router<crate::AppState> {
     Router::new()
         .route("/docket", get(docket_info))
+        .route("/stats", get(stats))
         .route("/items", get(list_items))
         .route("/items/{id}", get(get_item))
         .route("/items", post(create_item))
+        .route("/items/bulk", post(create_items))
         .route("/items/{id}/decision", post(record_decision))
 }
 
@@ -43,6 +48,21 @@ async fn docket_info(
     crate::execute_operation_http(
         &state,
         "docket_info",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query: BTreeMap::new(),
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn stats(
+    State(state): State<crate::AppState>,
+) -> Response {
+    crate::execute_operation_http(
+        &state,
+        "stats",
         GeneratedOperationInput {
             path: BTreeMap::new(),
             query: BTreeMap::new(),
@@ -95,6 +115,22 @@ async fn create_item(
             path: BTreeMap::new(),
             query,
             body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn create_items(
+    State(state): State<crate::AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    crate::execute_operation_http(
+        &state,
+        "create_items",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query: BTreeMap::new(),
+            body,
         },
     )
     .await
