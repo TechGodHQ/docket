@@ -60,6 +60,28 @@ curl -s "localhost:8951/items?status=pending"
 `POST /items` enforces design law 2: no context, recommendation, or action
 descriptor → the create is rejected as a producer bug.
 
+## Container (source-only)
+
+The repository ships a source-only container definition. These commands
+build and run the service locally; **nothing is deployed, published or
+pushed to a registry by them**.
+
+```sh
+docker build -t docket:ci .
+docker run -d --name docket -p 127.0.0.1:8951:8951 \
+  -v docket-data:/data docket:ci
+curl -s localhost:8951/docket
+```
+
+The image runs as a non-root user, stores SQLite under the `/data` volume
+(`DOCKET_DATA_DIR`), and binds `0.0.0.0` inside the container
+(`DOCKET_HTTP_HOST`; the published port above stays loopback-only). The
+Dockerfile declares a healthcheck against `GET /docket`.
+
+`bash scripts/container-smoke.sh` builds the image, creates an item over the
+HTTP API, restarts the container with the same named volume, and asserts the
+item persists; it exits non-zero and prints container logs on failure.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

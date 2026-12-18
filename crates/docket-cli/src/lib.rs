@@ -361,9 +361,16 @@ fn apply_data_dir_override(config: &mut DocketConfig, override_dir: Option<OsStr
     }
 }
 
+fn apply_http_host_override(config: &mut DocketConfig, override_host: Option<OsString>) {
+    if let Some(http_host) = override_host {
+        config.http_host = http_host.to_string_lossy().into_owned();
+    }
+}
+
 fn runtime_config() -> DocketConfig {
     let mut config = DocketConfig::default();
     apply_data_dir_override(&mut config, std::env::var_os("DOCKET_DATA_DIR"));
+    apply_http_host_override(&mut config, std::env::var_os("DOCKET_HTTP_HOST"));
     config
 }
 
@@ -372,7 +379,9 @@ fn open_store(config: &DocketConfig) -> anyhow::Result<Arc<dyn ItemStore>> {
     Ok(store)
 }
 
-/// HTTP entry: serve the clean API surface (design law (c)) on localhost.
+/// HTTP entry: serve the clean API surface (design law (c)) on the configured
+/// bind host. Defaults to loopback; `DOCKET_HTTP_HOST=0.0.0.0` makes the
+/// container's published port reachable.
 ///
 /// # Errors
 /// Propagates listener/serve failures.
@@ -380,7 +389,7 @@ pub async fn run_http() -> anyhow::Result<()> {
     let config = runtime_config();
     let state = AppState::new(open_store(&config)?);
     let app = http_router(state);
-    let addr = format!("127.0.0.1:{}", config.http_port);
+    let addr = format!("{}:{}", config.http_host, config.http_port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
     axum::serve(listener, app).await?;
@@ -456,6 +465,7 @@ mod tests {
             PathBuf::from("/opt/data/tmp/docket-config-override")
         );
         assert_eq!(config.http_port, 8951);
+        assert_eq!(config.http_host, "127.0.0.1");
     }
 
     #[test]
@@ -463,6 +473,20 @@ mod tests {
         let mut config = DocketConfig::default();
         apply_data_dir_override(&mut config, None);
         assert_eq!(config.data_dir, PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn http_host_environment_override_takes_precedence() {
+        let mut config = DocketConfig::default();
+        apply_http_host_override(&mut config, Some(OsString::from("0.0.0.0")));
+        assert_eq!(config.http_host, "0.0.0.0");
+    }
+
+    #[test]
+    fn missing_http_host_override_preserves_loopback() {
+        let mut config = DocketConfig::default();
+        apply_http_host_override(&mut config, None);
+        assert_eq!(config.http_host, "127.0.0.1");
     }
 
     fn state() -> AppState {
