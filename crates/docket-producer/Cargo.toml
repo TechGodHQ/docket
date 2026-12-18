@@ -1,0 +1,25 @@
+[package]
+name = "docket-producer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fixture-fed findings producer: maps fleet finding records into decision-ready Docket items. Maps and refuses only; never reads live systems and never executes."
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "docket-producer"
+path = "src/main.rs"
+
+[dependencies]
+docket-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -5,6 +5,7 @@ members = [
     "crates/docket-store-sqlite",
     "crates/docket-cli",
     "crates/docket-codegen",
+    "crates/docket-producer",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ repository = "https://github.com/TechGodHQ/docket"
 [workspace.dependencies]
 docket-core = { path = "crates/docket-core" }
 docket-store-sqlite = { path = "crates/docket-store-sqlite" }
+docket-producer = { path = "crates/docket-producer" }
 # Hydra is the sole projection mechanism (CLI/HTTP/MCP). Pinned to the
 # immutable published v0.3.0 tag.
 hydra-core = { git = "https://github.com/TechGodHQ/hydra", tag = "v0.3.0" }

@@ -227,6 +227,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "docket-producer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "docket-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "docket-store-sqlite"
 version = "0.1.0"
 dependencies = [
