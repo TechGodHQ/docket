@@ -60,6 +60,19 @@ curl -s "localhost:8951/items?status=pending"
 `POST /items` enforces design law 2: no context, recommendation, or action
 descriptor → the create is rejected as a producer bug.
 
+## Wire contract
+
+The generated TypeScript client types in
+`crates/docket-cli/generated/ts-client/index.ts` are deliberately
+`Record<string, unknown>` (opaque payloads emitted by the pinned
+`hydra-codegen`), refined by the consumer rather than by Docket. The
+normative statement of the wire contract is the fixture test
+`crates/docket-core/tests/wire_contract.rs`: it pins the serialized `Item`
+and `decision_log` field names and the `status` strings
+(`pending`, `dispatched`, `dismissed`). A consumer may depend on exactly
+those names; any change to them is intentional contract change and updates
+that fixture.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
