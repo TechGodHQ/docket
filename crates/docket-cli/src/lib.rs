@@ -71,6 +71,13 @@ fn bad_request(message: String) -> OperationError {
     }
 }
 
+fn internal_error(message: String) -> OperationError {
+    OperationError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+    }
+}
+
 fn not_found(id: &str) -> OperationError {
     OperationError {
         status: StatusCode::NOT_FOUND,
@@ -143,7 +150,7 @@ pub async fn execute_operation(
                 version: env!("CARGO_PKG_VERSION"),
                 role: "decision ledger, never executor",
             };
-            serde_json::to_value(info).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(info).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "stats" => {
             let items = state.store.list(None, None).map_err(store_error)?;
@@ -167,7 +174,8 @@ pub async fn execute_operation(
                 by_status,
                 by_source,
             };
-            serde_json::to_value(stats).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(stats)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "list_items" => {
             let status = match query_opt(&input, "status") {
@@ -194,7 +202,8 @@ pub async fn execute_operation(
             if let Some(limit) = limit {
                 items.truncate(limit);
             }
-            serde_json::to_value(items).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(items)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "get_item" => {
             let id = path_str(&input, "id")?;
@@ -203,7 +212,7 @@ pub async fn execute_operation(
                 .get(&id)
                 .map_err(store_error)?
                 .ok_or_else(|| not_found(&id))?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "create_item" => {
             let source = query_str(&input, "source")?;
@@ -217,11 +226,15 @@ pub async fn execute_operation(
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
             };
+            // Reject producer bugs at the boundary with the same producer-law
+            // message the bulk path reports, before any store write happens.
+            validate_item(&context, &recommendation, Some(&action))
+                .map_err(|error| bad_request(error.to_string()))?;
             let item = state
                 .store
                 .create(&source, &title, &context, &recommendation, &action)
                 .map_err(store_error)?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "create_items" => {
             let raw_items = input
@@ -277,7 +290,8 @@ pub async fn execute_operation(
                         .map_err(store_error)?,
                 );
             }
-            serde_json::to_value(created).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(created)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "record_decision" => {
             let id = path_str(&input, "id")?;
@@ -301,7 +315,7 @@ pub async fn execute_operation(
                 .store
                 .record_decision(&id, entry, new_status)
                 .map_err(store_error)?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         other => Err(bad_request(format!("unknown operation: {other}"))),
     }
@@ -571,8 +585,84 @@ mod tests {
         )
         .await
         .expect_err("producer bug must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "producer bug: item has no injected context");
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_without_recommendation_is_rejected() {
+        let st = state();
+        let err = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "t"),
+                    ("context", "real context"),
+                    ("recommendation", "  "),
+                    ("action_target", "comms"),
+                    ("action_operation", "send_email"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("producer bug must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "producer bug: item has no recommended action");
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn single_create_uses_the_bulk_producer_error_message() {
+        let st = state();
+        let single = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "t"),
+                    ("context", "  "),
+                    ("recommendation", "rec"),
+                    ("action_target", "comms"),
+                    ("action_operation", "send_email"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("single producer bug must be rejected");
+
+        let mut invalid = new_item("plane", "bad");
+        invalid["context"] = serde_json::json!("  ");
+        let body = serde_json::json!({ "items": [invalid] });
+        let bulk = execute_operation(&st, "create_items", input_with_body(&[], body))
+            .await
+            .expect_err("bulk producer bug must be rejected");
+
+        assert_eq!(single.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bulk.status, StatusCode::BAD_REQUEST);
+        assert_eq!(single.message, "producer bug: item has no injected context");
+        assert!(
+            bulk.message.ends_with(&single.message),
+            "bulk message {bulk:?} should carry the same producer-law text as single {single:?}"
+        );
+    }
+
+    #[test]
+    fn serialize_failure_maps_to_internal_server_error() {
+        let err = internal_error("serialize failed: test".to_string());
         assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(err.message.contains("producer bug"));
+        assert_eq!(err.message, "serialize failed: test");
     }
 
     #[tokio::test]
