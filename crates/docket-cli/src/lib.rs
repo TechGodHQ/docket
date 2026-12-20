@@ -213,9 +213,14 @@ pub async fn execute_operation(
             let action = ActionDescriptor {
                 target: query_str(&input, "action_target")?,
                 operation: query_str(&input, "action_operation")?,
-                params: query_opt(&input, "action_params")
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+                // An absent action_params still means `{}`; a present but
+                // unparseable value is a producer bug and must be rejected
+                // rather than silently rewritten into a no-parameter action.
+                params: match query_opt(&input, "action_params") {
+                    Some(raw) => serde_json::from_str(&raw)
+                        .map_err(|error| bad_request(format!("invalid action_params: {error}")))?,
+                    None => Value::Object(serde_json::Map::new()),
+                },
             };
             let item = state
                 .store
@@ -733,6 +738,128 @@ mod tests {
             .expect_err("invalid batch must be rejected");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("no injected context"));
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_item_defaults_absent_action_params_to_empty_object() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "no params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "inspect_fixture"),
+                ],
+            ),
+        )
+        .await
+        .expect("create without params");
+        assert_eq!(
+            created["action_descriptor"]["params"],
+            serde_json::json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn create_item_stores_valid_action_params_as_given() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "with params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "merge_pr"),
+                    ("action_params", "{\"pr\": 7, \"repo\": \"docket\"}"),
+                ],
+            ),
+        )
+        .await
+        .expect("create with params");
+        assert_eq!(
+            created["action_descriptor"]["params"],
+            serde_json::json!({"pr": 7, "repo": "docket"})
+        );
+    }
+
+    #[tokio::test]
+    async fn create_item_rejects_malformed_action_params_without_writing() {
+        let st = state();
+        let err = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "bad params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "merge_pr"),
+                    ("action_params", "{not json"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("malformed params must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("action_params"));
+        assert!(err.message.contains("line 1"));
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_items_stores_typed_params_and_rejects_missing_params() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_items",
+            input_with_body(
+                &[],
+                serde_json::json!({ "items": [new_item("plane", "typed")] }),
+            ),
+        )
+        .await
+        .expect("bulk create");
+        assert_eq!(
+            created[0]["action_descriptor"]["params"],
+            serde_json::json!({"fixture": "typed"})
+        );
+
+        let st = state();
+        let mut missing = new_item("plane", "missing");
+        missing["action_descriptor"]
+            .as_object_mut()
+            .expect("descriptor object")
+            .remove("params");
+        let err = execute_operation(
+            &st,
+            "create_items",
+            input_with_body(&[], serde_json::json!({ "items": [missing] })),
+        )
+        .await
+        .expect_err("missing params must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("invalid item[0]"));
         let all = execute_operation(&st, "list_items", input(&[], &[]))
             .await
             .expect("list");
