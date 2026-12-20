@@ -35,7 +35,7 @@ and are rejected at the boundary.
 | `crates/docket-codegen` | Codegen shim over the pinned `hydra-codegen` |
 
 Hydra is the sole projection mechanism, pinned to the immutable
-[`v0.3.0` tag](https://github.com/TechGodHQ/hydra) of TechGodHQ/hydra.
+[`v0.4.0` tag](https://github.com/TechGodHQ/hydra) of TechGodHQ/hydra.
 `api/operations.yaml` is the single source of truth; generated artifacts are
 committed and CI fails if they go stale.
 
@@ -80,6 +80,26 @@ and `decision_log` field names and the `status` strings
 (`pending`, `dispatched`, `dismissed`). A consumer may depend on exactly
 those names; any change to them is intentional contract change and updates
 that fixture.
+
+## MCP surface
+
+The same `docket-http` process also serves Docket's generated MCP tools at
+`POST http://127.0.0.1:8951/mcp` through the `hydra-mcp-http` runtime
+(protocol revision `2026-07-28`). One listener, one process, one store:
+
+- `server/discover` — server identity (`docket`) and supported protocol
+  revision.
+- `tools/list` — exactly the seven generated tools: `docket_info`, `stats`,
+  `list_items`, `get_item`, `create_item`, `create_items`,
+  `record_decision`.
+- `tools/call` — dispatches through the same `execute_operation` the REST
+  and CLI surfaces use; write tools apply the same producer-boundary
+  validation.
+
+The transport defaults to `OriginPolicy::RejectPresented`: requests without
+an `Origin` header are served, and every request presenting one is rejected
+with HTTP 403 before dispatch. `POST /items` etc. remain available on the
+same listener.
 
 ## License
 

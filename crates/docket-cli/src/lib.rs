@@ -369,9 +369,114 @@ pub async fn execute_operation_http(
     }
 }
 
-/// Build the HTTP router for docket.
-pub fn http_router(state: AppState) -> axum::Router {
-    generated::generated_router().with_state(state)
+/// Extract the generated parameter-location table used by the MCP transport.
+/// The table is emitted by Hydra; no parameter-name inference is performed
+/// here.
+#[must_use]
+pub fn mcp_locations(tools: &Value) -> Value {
+    tools
+        .get("locations")
+        .and_then(|locations| locations.get("tools"))
+        .cloned()
+        .unwrap_or_else(|| tools.get("locations").cloned().unwrap_or(Value::Null))
+}
+
+/// Adapt a generated MCP tool call to the one Docket operation dispatcher.
+///
+/// This function is deliberately the only MCP parameter-routing
+/// implementation: the transport closure cannot grow a second one. Absent or
+/// null arguments are skipped rather than serialized, so optional parameters
+/// keep the dispatcher's own defaults (the Hydra Notes example writes a
+/// literal `"null"` query value for absent optionals, which would make
+/// `record_decision`'s default `new_status` and `list_items`' filters fail).
+///
+/// # Errors
+/// Returns a message when the tool arguments are not an object or the
+/// operation itself fails.
+pub async fn dispatch_mcp_tool(
+    state: &AppState,
+    locations: &Value,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    let Some(args) = args.as_object() else {
+        return Err("tool arguments must be an object".to_owned());
+    };
+    let mut path = BTreeMap::new();
+    let mut query = BTreeMap::new();
+    let mut body = Value::Null;
+    let op_locations = locations
+        .as_object()
+        .and_then(|object| object.get(&name))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut body_map = serde_json::Map::new();
+    for (key, location) in &op_locations {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        match location.as_str().unwrap_or("body") {
+            "path" => {
+                path.insert(key.clone(), value.as_str().unwrap_or_default().to_owned());
+            }
+            "query" => {
+                query.insert(key.clone(), value.to_string().trim_matches('"').to_owned());
+            }
+            _ => {
+                body_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if !body_map.is_empty() {
+        body = Value::Object(body_map);
+    }
+    let input = generated::GeneratedOperationInput { path, query, body };
+    execute_operation(state, &name, input)
+        .await
+        .map_err(|error| error.message)
+}
+
+/// Build the Docket MCP-over-HTTP router without binding a listener.
+///
+/// The router serves the generated tool manifest over the stateless MCP
+/// HTTP transport with server name `docket` and an explicit
+/// [`hydra_mcp_http::OriginPolicy::RejectPresented`] policy.
+///
+/// # Errors
+/// Returns a configuration error when the generated manifest or the Origin
+/// policy cannot be safely represented by the transport.
+pub fn mcp_http_router(state: AppState) -> anyhow::Result<axum::Router> {
+    let tools: Value = serde_json::from_str(GENERATED_MCP_JSON)?;
+    let locations = mcp_locations(&tools);
+    let config = hydra_mcp_http::ServerConfig::new(
+        "docket",
+        env!("CARGO_PKG_VERSION"),
+        tools,
+        hydra_mcp_http::OriginPolicy::RejectPresented,
+    );
+    let runtime = hydra_mcp_http::router(config, move |name, args| {
+        let state = state.clone();
+        let locations = locations.clone();
+        async move { dispatch_mcp_tool(&state, &locations, name, args).await }
+    })
+    .map_err(|error| anyhow::anyhow!("mcp HTTP configuration error: {error}"))?;
+    Ok(axum::Router::new().nest("/mcp", runtime))
+}
+
+/// Build the HTTP router for docket: the REST surface and the MCP surface
+/// share one listener, one process and one store.
+///
+/// # Errors
+/// Returns a configuration error when the MCP router cannot be built from
+/// the generated manifest.
+pub fn http_router(state: AppState) -> anyhow::Result<axum::Router> {
+    Ok(generated::generated_router()
+        .with_state(state.clone())
+        .merge(mcp_http_router(state)?))
 }
 
 fn apply_data_dir_override(config: &mut DocketConfig, override_dir: Option<OsString>) {
@@ -398,7 +503,7 @@ fn open_store(config: &DocketConfig) -> anyhow::Result<Arc<dyn ItemStore>> {
 pub async fn run_http() -> anyhow::Result<()> {
     let config = runtime_config();
     let state = AppState::new(open_store(&config)?);
-    let app = http_router(state);
+    let app = http_router(state)?;
     let addr = format!("127.0.0.1:{}", config.http_port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
