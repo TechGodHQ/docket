@@ -29,7 +29,8 @@ and are rejected at the boundary.
 
 | Crate | Purpose |
 |-------|---------|
-| `crates/docket-core` | Domain model: `Item`, `ActionDescriptor`, `DecisionLogEntry`, producer-boundary validation, store trait (+ in-memory store; SQLite under `/data` lands with the storage ticket) |
+| `crates/docket-core` | Domain model: `Item`, `ActionDescriptor`, `DecisionLogEntry`, producer-boundary validation, store trait (+ in-memory store) |
+| `crates/docket-store-sqlite` | Durable SQLite `ItemStore` backend; `docket.sqlite3` lives under the configured data directory |
 | `crates/docket-cli` | Hydra-projected operations: CLI, HTTP (axum), MCP manifest, TS client |
 | `crates/docket-codegen` | Codegen shim over the pinned `hydra-codegen` |
 
@@ -49,10 +50,17 @@ cargo fmt --all -- --check
 cd crates/docket-cli && cargo run -p docket-codegen --bin docket-codegen -- write
 ```
 
+## Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DOCKET_DATA_DIR` | `/data` | Directory holding the SQLite database (`docket.sqlite3`). The default targets the deployment `/data` volume; local runs should point it inside the working tree, e.g. `./.docket-data`. |
+
 ## HTTP surface
 
 ```sh
-cargo run -p docket-cli --bin docket-http   # listens on 127.0.0.1:8951
+# Local run: keep the data directory inside the working tree, never /data.
+DOCKET_DATA_DIR=./.docket-data cargo run -p docket-cli --bin docket-http   # listens on 127.0.0.1:8951
 curl -s localhost:8951/docket
 curl -s "localhost:8951/items?status=pending"
 ```
