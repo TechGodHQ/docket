@@ -1,0 +1,133 @@
+[
+  {
+    "finding_id": "find-0001",
+    "agent": "hermes-coding",
+    "issue_id": "19b1db35-fe06-4d48-a26b-0b1c0499555f",
+    "identifier": "DOCKET-3",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/19b1db35-fe06-4d48-a26b-0b1c0499555f",
+    "revision": "de2766675234e6a74c1076b0fcb806903975591f8a4e7a3ae77cfd228e7adea8",
+    "category": "acceptance_gap",
+    "observation": "The fixture-fed producer tests do not yet cover the refusal reasons.",
+    "consequence": "An unknown category or empty field could file a half-formed item.",
+    "evidence": [
+      "crates/docket-producer/src/lib.rs",
+      "crates/docket-producer/tests/producer.rs"
+    ],
+    "requested_action": "Add one fixture per refusal reason and assert each is refused.",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0002",
+    "agent": "hermes-coding",
+    "issue_id": "d5bd89ee-112e-47e2-a189-25680de23bd0",
+    "identifier": "DOCKET-7",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/d5bd89ee-112e-47e2-a189-25680de23bd0",
+    "revision": "1c4686fd331db1db6f06535b4dca2dbeb026a4863bbd00cb8b4310487ab1f366",
+    "category": "ownership_gap",
+    "observation": "The ambiguous pull request matches both DOCKET-7 and DOCKET-9.",
+    "consequence": "No single issue owns the merge decision.",
+    "evidence": [
+      "https://github.com/TechGodHQ/docket/pull/12"
+    ],
+    "requested_action": "Assign the pull request to exactly one owning issue before merge.",
+    "responsible_party": "shiv"
+  },
+  {
+    "finding_id": "find-0003",
+    "agent": "hermes-coding",
+    "issue_id": "ad45b4ca-7136-4f1b-a75a-f8a315e10ee2",
+    "identifier": "DOCKET-8",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/ad45b4ca-7136-4f1b-a75a-f8a315e10ee2",
+    "revision": "bc774e2a7edc14d17437c58252ad93811c0b44b72f558800af65bce5bd58544f",
+    "category": "mystery",
+    "observation": "The category is not one of the four decision categories.",
+    "consequence": "An unknown category must be refused, never defaulted.",
+    "evidence": [],
+    "requested_action": "Refuse this record.",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0004",
+    "agent": "hermes-coding",
+    "issue_id": "69309742-73cf-4325-bfa4-eade92e8ed18",
+    "identifier": "DOCKET-9",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/69309742-73cf-4325-bfa4-eade92e8ed18",
+    "revision": "fa3c77552b9346c57ca2798ef3b845b5e588da3e8f2a1a105fd1406b32b536a9",
+    "category": "stale_context",
+    "observation": "   ",
+    "consequence": "An item without injected context is a producer bug.",
+    "evidence": [],
+    "requested_action": "Refuse this record.",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0005",
+    "agent": "hermes-coding",
+    "issue_id": "94b553c7-7bf6-4a2d-9161-a011ec10321c",
+    "identifier": "DOCKET-10",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/94b553c7-7bf6-4a2d-9161-a011ec10321c",
+    "revision": "88e2c8ab374328e8cbbeb15869d7a797e90d69e90ee4b5aaba7d23e791448ce4",
+    "category": "acceptance_gap",
+    "observation": "The record states no recommendation.",
+    "consequence": "An item without a recommended action is undecidable.",
+    "evidence": [],
+    "requested_action": "",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0006",
+    "agent": "hermes-coding",
+    "issue_id": "03f590fe-ecfb-46f8-8fa8-61454f46bae1",
+    "identifier": "DOCKET-11",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/03f590fe-ecfb-46f8-8fa8-61454f46bae1",
+    "revision": "35f0d49c776cf7f233a5d563255ffdd35561be67a5e9b12abb3d5c1bd12dd3e4",
+    "category": "stale_context",
+    "observation": "The record names no responsible party.",
+    "consequence": "An action descriptor without a target worker is undispatchable.",
+    "evidence": [],
+    "requested_action": "Refuse this record.",
+    "responsible_party": ""
+  },
+  {
+    "finding_id": "",
+    "agent": "hermes-coding",
+    "issue_id": "7d74a479-0597-4d1f-9b2c-847cd6556f37",
+    "identifier": "DOCKET-12",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/7d74a479-0597-4d1f-9b2c-847cd6556f37",
+    "revision": "4ed1a7c6f42e970d8107aaea7eb6379ecb02ebc8333e592cd18c8c5d3b59268d",
+    "category": "doctrine_conflict",
+    "observation": "The record has no stable finding id.",
+    "consequence": "The idempotency cursor cannot track it.",
+    "evidence": [],
+    "requested_action": "Refuse this record.",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0008",
+    "agent": "hermes-coding",
+    "issue_id": "4bcba847-9c69-4539-9711-42ffcbec0598",
+    "identifier": "  ",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/4bcba847-9c69-4539-9711-42ffcbec0598",
+    "revision": "3bcf85650b258a03750120b716fe8117683ab918bf76661dea98dd703a5802bc",
+    "category": "doctrine_conflict",
+    "observation": "The record has no human-readable identifier.",
+    "consequence": "The decision title would be ambiguous.",
+    "evidence": [],
+    "requested_action": "Refuse this record.",
+    "responsible_party": "hermes-coding"
+  },
+  {
+    "finding_id": "find-0001",
+    "agent": "hermes-coding",
+    "issue_id": "19b1db35-fe06-4d48-a26b-0b1c0499555f",
+    "identifier": "DOCKET-3",
+    "issue_url": "http://plane.codefold.org/techgodhq/projects/ce451bcf-bc18-4969-aa44-c888aebba42f/issues/19b1db35-fe06-4d48-a26b-0b1c0499555f",
+    "revision": "de2766675234e6a74c1076b0fcb806903975591f8a4e7a3ae77cfd228e7adea8",
+    "category": "acceptance_gap",
+    "observation": "Duplicate copy of find-0001 in the same batch.",
+    "consequence": "The second copy must not file twice.",
+    "evidence": [],
+    "requested_action": "File nothing for this duplicate.",
+    "responsible_party": "hermes-coding"
+  }
+]
