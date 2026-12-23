@@ -22,8 +22,10 @@ path = "src/bin/docket-http.rs"
 docket-core = { workspace = true }
 docket-store-sqlite = { workspace = true }
 # Hydra projection lives in crates/docket-codegen (pinned hydra-core +
-# hydra-codegen at tag v0.3.0); generated artifacts are committed under
-# generated/ and gated by `check` in CI.
+# hydra-codegen at tag v0.4.0); generated artifacts are committed under
+# generated/ and gated by `check` in CI. hydra-mcp-http serves the generated
+# MCP tools at /mcp on the same listener as the REST surface.
+hydra-mcp-http = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
