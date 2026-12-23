@@ -194,7 +194,10 @@ async fn independent_loopback_client_discovers_lists_and_round_trips_docket_tool
         "recommendation": "record a fixture decision",
         "action_target": "hermes-coding",
         "action_operation": "inspect_fixture",
-        "action_params": {"fixture": true}
+        // The generated tool schema declares `action_params` as a string
+        // carrying a JSON object, so the schema-conforming client form is the
+        // JSON-encoded string below (not a bare object).
+        "action_params": "{\"fixture\": true}"
     }));
     let (create_status, _create_headers, create) = post_json(
         address,
@@ -320,6 +323,97 @@ async fn independent_loopback_client_discovers_lists_and_round_trips_docket_tool
         1
     );
     println!("POST tools/call stats => HTTP {stats_status}; {stats}");
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
+/// Regression for query-located argument encoding: JSON-significant
+/// characters must reach the one operation dispatcher verbatim.
+///
+/// The generated manifest places every free-text `create_item` and
+/// `record_decision` field in the query location, and declares
+/// `action_params` as a JSON-encoded string. Encoding a JSON string with
+/// `Value::to_string()` and trimming quote characters corrupts quotes,
+/// backslashes and control characters and breaks the schema-typed
+/// `action_params` form.
+#[tokio::test]
+async fn quoted_escaped_and_schema_typed_arguments_round_trip_verbatim() {
+    let state = AppState::new(Arc::new(InMemoryStore::new()));
+    let app = http_router(state).expect("docket HTTP router");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, shutdown_signal) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_signal.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let title = "He said \"hi\"";
+    let context = "path C:\\tmp\\fixture\\context";
+    let recommendation = "approve \"now\"\nfinal line";
+    let (create_status, _create_headers, create) = post_json(
+        address,
+        "tools/call",
+        Some("create_item"),
+        tool_call_params(
+            "create_item",
+            tool_arguments(json!({
+                "source": "synthetic",
+                "title": title,
+                "context": context,
+                "recommendation": recommendation,
+                "action_target": "hermes-coding",
+                "action_operation": "inspect_fixture",
+                "action_params": "{\"quoted\": \"value\"}"
+            })),
+        ),
+        1,
+    )
+    .await;
+    assert_eq!(create_status, 200);
+    assert_eq!(create["result"]["isError"], Value::Null);
+    let item = &create["result"]["structuredContent"];
+    assert_eq!(item["title"], title);
+    assert_eq!(item["context"], context);
+    assert_eq!(item["recommendation"], recommendation);
+    assert_eq!(
+        item["action_descriptor"]["params"],
+        json!({"quoted": "value"})
+    );
+    let item_id = item["id"].as_str().expect("created item id").to_string();
+    println!("POST tools/call create_item (quoted text) => HTTP {create_status}; {create}");
+
+    let actor = "actor \"quoted\"";
+    let decision = "approve \\ path";
+    let note = "note with \"quotes\" and C:\\tmp\\x";
+    let (decision_status, _decision_headers, recorded) = post_json(
+        address,
+        "tools/call",
+        Some("record_decision"),
+        tool_call_params(
+            "record_decision",
+            tool_arguments(json!({
+                "id": item_id,
+                "actor": actor,
+                "decision": decision,
+                "note": note
+            })),
+        ),
+        2,
+    )
+    .await;
+    assert_eq!(decision_status, 200);
+    assert_eq!(recorded["result"]["isError"], Value::Null);
+    let entry = &recorded["result"]["structuredContent"]["decision_log"][0];
+    assert_eq!(entry["actor"], actor);
+    assert_eq!(entry["decision"], decision);
+    assert_eq!(entry["note"], note);
+    println!("POST tools/call record_decision (quoted text) => HTTP {decision_status}; {recorded}");
 
     shutdown.send(()).unwrap();
     server.await.unwrap();

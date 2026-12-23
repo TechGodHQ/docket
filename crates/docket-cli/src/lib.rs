@@ -424,7 +424,16 @@ pub async fn dispatch_mcp_tool(
                 path.insert(key.clone(), value.as_str().unwrap_or_default().to_owned());
             }
             "query" => {
-                query.insert(key.clone(), value.to_string().trim_matches('"').to_owned());
+                // Query values are text, so a JSON string must reach the
+                // dispatcher verbatim: `to_string()` would JSON-encode it
+                // (adding quotes and escapes) and corrupt free-text content.
+                // Non-strings use their JSON rendering (`limit` -> `5`).
+                query.insert(
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_string),
+                );
             }
             _ => {
                 body_map.insert(key.clone(), value.clone());
