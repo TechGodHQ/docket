@@ -71,6 +71,13 @@ fn bad_request(message: String) -> OperationError {
     }
 }
 
+fn internal_error(message: String) -> OperationError {
+    OperationError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+    }
+}
+
 fn not_found(id: &str) -> OperationError {
     OperationError {
         status: StatusCode::NOT_FOUND,
@@ -143,7 +150,7 @@ pub async fn execute_operation(
                 version: env!("CARGO_PKG_VERSION"),
                 role: "decision ledger, never executor",
             };
-            serde_json::to_value(info).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(info).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "stats" => {
             let items = state.store.list(None, None).map_err(store_error)?;
@@ -167,7 +174,8 @@ pub async fn execute_operation(
                 by_status,
                 by_source,
             };
-            serde_json::to_value(stats).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(stats)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "list_items" => {
             let status = match query_opt(&input, "status") {
@@ -194,7 +202,8 @@ pub async fn execute_operation(
             if let Some(limit) = limit {
                 items.truncate(limit);
             }
-            serde_json::to_value(items).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(items)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "get_item" => {
             let id = path_str(&input, "id")?;
@@ -203,7 +212,7 @@ pub async fn execute_operation(
                 .get(&id)
                 .map_err(store_error)?
                 .ok_or_else(|| not_found(&id))?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "create_item" => {
             let source = query_str(&input, "source")?;
@@ -213,15 +222,24 @@ pub async fn execute_operation(
             let action = ActionDescriptor {
                 target: query_str(&input, "action_target")?,
                 operation: query_str(&input, "action_operation")?,
-                params: query_opt(&input, "action_params")
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+                // An absent action_params still means `{}`; a present but
+                // unparseable value is a producer bug and must be rejected
+                // rather than silently rewritten into a no-parameter action.
+                params: match query_opt(&input, "action_params") {
+                    Some(raw) => serde_json::from_str(&raw)
+                        .map_err(|error| bad_request(format!("invalid action_params: {error}")))?,
+                    None => Value::Object(serde_json::Map::new()),
+                },
             };
+            // Reject producer bugs at the boundary with the same producer-law
+            // message the bulk path reports, before any store write happens.
+            validate_item(&context, &recommendation, Some(&action))
+                .map_err(|error| bad_request(error.to_string()))?;
             let item = state
                 .store
                 .create(&source, &title, &context, &recommendation, &action)
                 .map_err(store_error)?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "create_items" => {
             let raw_items = input
@@ -277,7 +295,8 @@ pub async fn execute_operation(
                         .map_err(store_error)?,
                 );
             }
-            serde_json::to_value(created).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(created)
+                .map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         "record_decision" => {
             let id = path_str(&input, "id")?;
@@ -301,7 +320,7 @@ pub async fn execute_operation(
                 .store
                 .record_decision(&id, entry, new_status)
                 .map_err(store_error)?;
-            serde_json::to_value(item).map_err(|e| bad_request(format!("serialize failed: {e}")))
+            serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
         other => Err(bad_request(format!("unknown operation: {other}"))),
     }
@@ -350,9 +369,123 @@ pub async fn execute_operation_http(
     }
 }
 
-/// Build the HTTP router for docket.
-pub fn http_router(state: AppState) -> axum::Router {
-    generated::generated_router().with_state(state)
+/// Extract the generated parameter-location table used by the MCP transport.
+/// The table is emitted by Hydra; no parameter-name inference is performed
+/// here.
+#[must_use]
+pub fn mcp_locations(tools: &Value) -> Value {
+    tools
+        .get("locations")
+        .and_then(|locations| locations.get("tools"))
+        .cloned()
+        .unwrap_or_else(|| tools.get("locations").cloned().unwrap_or(Value::Null))
+}
+
+/// Adapt a generated MCP tool call to the one Docket operation dispatcher.
+///
+/// This function is deliberately the only MCP parameter-routing
+/// implementation: the transport closure cannot grow a second one. Absent or
+/// null arguments are skipped rather than serialized, so optional parameters
+/// keep the dispatcher's own defaults (the Hydra Notes example writes a
+/// literal `"null"` query value for absent optionals, which would make
+/// `record_decision`'s default `new_status` and `list_items`' filters fail).
+///
+/// # Errors
+/// Returns a message when the tool arguments are not an object or the
+/// operation itself fails.
+pub async fn dispatch_mcp_tool(
+    state: &AppState,
+    locations: &Value,
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    let Some(args) = args.as_object() else {
+        return Err("tool arguments must be an object".to_owned());
+    };
+    let mut path = BTreeMap::new();
+    let mut query = BTreeMap::new();
+    let mut body = Value::Null;
+    let op_locations = locations
+        .as_object()
+        .and_then(|object| object.get(&name))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut body_map = serde_json::Map::new();
+    for (key, location) in &op_locations {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        match location.as_str().unwrap_or("body") {
+            "path" => {
+                path.insert(key.clone(), value.as_str().unwrap_or_default().to_owned());
+            }
+            "query" => {
+                // Query values are text, so a JSON string must reach the
+                // dispatcher verbatim: `to_string()` would JSON-encode it
+                // (adding quotes and escapes) and corrupt free-text content.
+                // Non-strings use their JSON rendering (`limit` -> `5`).
+                query.insert(
+                    key.clone(),
+                    value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_string),
+                );
+            }
+            _ => {
+                body_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if !body_map.is_empty() {
+        body = Value::Object(body_map);
+    }
+    let input = generated::GeneratedOperationInput { path, query, body };
+    execute_operation(state, &name, input)
+        .await
+        .map_err(|error| error.message)
+}
+
+/// Build the Docket MCP-over-HTTP router without binding a listener.
+///
+/// The router serves the generated tool manifest over the stateless MCP
+/// HTTP transport with server name `docket` and an explicit
+/// [`hydra_mcp_http::OriginPolicy::RejectPresented`] policy.
+///
+/// # Errors
+/// Returns a configuration error when the generated manifest or the Origin
+/// policy cannot be safely represented by the transport.
+pub fn mcp_http_router(state: AppState) -> anyhow::Result<axum::Router> {
+    let tools: Value = serde_json::from_str(GENERATED_MCP_JSON)?;
+    let locations = mcp_locations(&tools);
+    let config = hydra_mcp_http::ServerConfig::new(
+        "docket",
+        env!("CARGO_PKG_VERSION"),
+        tools,
+        hydra_mcp_http::OriginPolicy::RejectPresented,
+    );
+    let runtime = hydra_mcp_http::router(config, move |name, args| {
+        let state = state.clone();
+        let locations = locations.clone();
+        async move { dispatch_mcp_tool(&state, &locations, name, args).await }
+    })
+    .map_err(|error| anyhow::anyhow!("mcp HTTP configuration error: {error}"))?;
+    Ok(axum::Router::new().nest("/mcp", runtime))
+}
+
+/// Build the HTTP router for docket: the REST surface and the MCP surface
+/// share one listener, one process and one store.
+///
+/// # Errors
+/// Returns a configuration error when the MCP router cannot be built from
+/// the generated manifest.
+pub fn http_router(state: AppState) -> anyhow::Result<axum::Router> {
+    Ok(generated::generated_router()
+        .with_state(state.clone())
+        .merge(mcp_http_router(state)?))
 }
 
 fn apply_data_dir_override(config: &mut DocketConfig, override_dir: Option<OsString>) {
@@ -388,7 +521,7 @@ fn open_store(config: &DocketConfig) -> anyhow::Result<Arc<dyn ItemStore>> {
 pub async fn run_http() -> anyhow::Result<()> {
     let config = runtime_config();
     let state = AppState::new(open_store(&config)?);
-    let app = http_router(state);
+    let app = http_router(state)?;
     let addr = format!("{}:{}", config.http_host, config.http_port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
@@ -595,8 +728,84 @@ mod tests {
         )
         .await
         .expect_err("producer bug must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "producer bug: item has no injected context");
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_without_recommendation_is_rejected() {
+        let st = state();
+        let err = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "t"),
+                    ("context", "real context"),
+                    ("recommendation", "  "),
+                    ("action_target", "comms"),
+                    ("action_operation", "send_email"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("producer bug must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "producer bug: item has no recommended action");
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn single_create_uses_the_bulk_producer_error_message() {
+        let st = state();
+        let single = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "t"),
+                    ("context", "  "),
+                    ("recommendation", "rec"),
+                    ("action_target", "comms"),
+                    ("action_operation", "send_email"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("single producer bug must be rejected");
+
+        let mut invalid = new_item("plane", "bad");
+        invalid["context"] = serde_json::json!("  ");
+        let body = serde_json::json!({ "items": [invalid] });
+        let bulk = execute_operation(&st, "create_items", input_with_body(&[], body))
+            .await
+            .expect_err("bulk producer bug must be rejected");
+
+        assert_eq!(single.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bulk.status, StatusCode::BAD_REQUEST);
+        assert_eq!(single.message, "producer bug: item has no injected context");
+        assert!(
+            bulk.message.ends_with(&single.message),
+            "bulk message {bulk:?} should carry the same producer-law text as single {single:?}"
+        );
+    }
+
+    #[test]
+    fn serialize_failure_maps_to_internal_server_error() {
+        let err = internal_error("serialize failed: test".to_string());
         assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(err.message.contains("producer bug"));
+        assert_eq!(err.message, "serialize failed: test");
     }
 
     #[tokio::test]
@@ -757,6 +966,128 @@ mod tests {
             .expect_err("invalid batch must be rejected");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("no injected context"));
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_item_defaults_absent_action_params_to_empty_object() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "no params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "inspect_fixture"),
+                ],
+            ),
+        )
+        .await
+        .expect("create without params");
+        assert_eq!(
+            created["action_descriptor"]["params"],
+            serde_json::json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn create_item_stores_valid_action_params_as_given() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "with params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "merge_pr"),
+                    ("action_params", "{\"pr\": 7, \"repo\": \"docket\"}"),
+                ],
+            ),
+        )
+        .await
+        .expect("create with params");
+        assert_eq!(
+            created["action_descriptor"]["params"],
+            serde_json::json!({"pr": 7, "repo": "docket"})
+        );
+    }
+
+    #[tokio::test]
+    async fn create_item_rejects_malformed_action_params_without_writing() {
+        let st = state();
+        let err = execute_operation(
+            &st,
+            "create_item",
+            input(
+                &[],
+                &[
+                    ("source", "plane"),
+                    ("title", "bad params"),
+                    ("context", "synthetic context"),
+                    ("recommendation", "inspect"),
+                    ("action_target", "hermes-coding"),
+                    ("action_operation", "merge_pr"),
+                    ("action_params", "{not json"),
+                ],
+            ),
+        )
+        .await
+        .expect_err("malformed params must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("action_params"));
+        assert!(err.message.contains("line 1"));
+        let all = execute_operation(&st, "list_items", input(&[], &[]))
+            .await
+            .expect("list");
+        assert_eq!(all.as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_items_stores_typed_params_and_rejects_missing_params() {
+        let st = state();
+        let created = execute_operation(
+            &st,
+            "create_items",
+            input_with_body(
+                &[],
+                serde_json::json!({ "items": [new_item("plane", "typed")] }),
+            ),
+        )
+        .await
+        .expect("bulk create");
+        assert_eq!(
+            created[0]["action_descriptor"]["params"],
+            serde_json::json!({"fixture": "typed"})
+        );
+
+        let st = state();
+        let mut missing = new_item("plane", "missing");
+        missing["action_descriptor"]
+            .as_object_mut()
+            .expect("descriptor object")
+            .remove("params");
+        let err = execute_operation(
+            &st,
+            "create_items",
+            input_with_body(&[], serde_json::json!({ "items": [missing] })),
+        )
+        .await
+        .expect_err("missing params must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("invalid item[0]"));
         let all = execute_operation(&st, "list_items", input(&[], &[]))
             .await
             .expect("list");
