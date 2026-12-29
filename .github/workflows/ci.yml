@@ -35,3 +35,18 @@ jobs:
       - name: Check generated hydra artifacts
         run: |
           cd crates/docket-cli && cargo run --locked -p docket-codegen --bin docket-codegen -- check
+
+  container:
+    name: Container build and smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t docket:ci .
+
+      - name: Container smoke (restart persistence)
+        env:
+          DOCKET_SMOKE_IMAGE: docket:ci
+          DOCKET_SMOKE_SKIP_BUILD: "1"
+        run: bash scripts/container-smoke.sh
