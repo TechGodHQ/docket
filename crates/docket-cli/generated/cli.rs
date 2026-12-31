@@ -18,7 +18,7 @@ pub enum GeneratedCommand {
     CreateItem(CreateItemArgs),
     /// Bulk-append pending items for producers. Every item must carry injected context, a recommendation, and a declarative action descriptor; any producer-law violation rejects the batch before any write (design law 2).
     CreateItems(CreateItemsArgs),
-    /// Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).
+    /// Append a decision to a pending item's decision log and move its status. An item that is already decided is refused with HTTP 409 naming the item and its current status, and nothing is written; the append-only decision log stays intact. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer.
     RecordDecision(RecordDecisionArgs),
 }
 
@@ -123,7 +123,7 @@ pub struct RecordDecisionArgs {
     /// Optional rationale.
     #[arg(long)]
     pub note: Option<String>,
-    /// Resulting status (dispatched or dismissed; defaults to dispatched).
+    /// Resulting status (pending, dispatched, or dismissed; defaults to dispatched). Pass pending to keep a deferred item decidable.
     #[arg(long)]
     pub new_status: Option<String>,
 }

@@ -13,6 +13,14 @@ pub enum StoreError {
     /// The id does not exist in the ledger.
     #[error("item not found: {0}")]
     NotFound(String),
+    /// The item already holds a decision; a further decision is refused.
+    #[error("item {id} is already decided (current status: {status})")]
+    AlreadyDecided {
+        /// The item whose decision was refused.
+        id: String,
+        /// The item's current status at refusal time.
+        status: &'static str,
+    },
     /// Backend failure.
     #[error("store failure: {0}")]
     Backend(String),
@@ -53,9 +61,31 @@ pub trait ItemStore: Send + Sync {
 
     /// Append a decision to the item's log and move its status forward.
     ///
+    /// This is the unguarded append primitive: the dispatch seam uses it to
+    /// add receipt/error entries to items that are already decided. A
+    /// caller accepting a *new decision* must use [`ItemStore::decide`],
+    /// which refuses a non-pending item atomically.
+    ///
     /// # Errors
     /// Unknown id or backend failure.
     fn record_decision(
+        &self,
+        id: &str,
+        entry: DecisionLogEntry,
+        new_status: ItemStatus,
+    ) -> Result<Item, StoreError>;
+
+    /// Append a decision to a pending item and move its status forward.
+    ///
+    /// The status check and the write happen atomically inside the backend
+    /// (the in-memory mutex, or the SQLite immediate transaction), so two
+    /// concurrent decisions on one pending item cannot both append.
+    ///
+    /// # Errors
+    /// [`StoreError::AlreadyDecided`] when the item's current status is not
+    /// [`ItemStatus::Pending`] (nothing is written), [`StoreError::NotFound`]
+    /// for an unknown id, or a backend failure.
+    fn decide(
         &self,
         id: &str,
         entry: DecisionLogEntry,
@@ -145,6 +175,27 @@ impl ItemStore for InMemoryStore {
         item.status = new_status;
         Ok(item.clone())
     }
+
+    fn decide(
+        &self,
+        id: &str,
+        entry: DecisionLogEntry,
+        new_status: ItemStatus,
+    ) -> Result<Item, StoreError> {
+        let mut items = self.items.lock().expect("items lock");
+        let item = items
+            .get_mut(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        if item.status != ItemStatus::Pending {
+            return Err(StoreError::AlreadyDecided {
+                id: id.to_string(),
+                status: item.status.as_str(),
+            });
+        }
+        item.decision_log.push(entry);
+        item.status = new_status;
+        Ok(item.clone())
+    }
 }
 
 #[cfg(test)]
@@ -203,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_log_is_append_only_and_sets_status() {
+    fn decide_is_guarded_and_the_append_path_stays_available() {
         let store = InMemoryStore::new();
         let item = store
             .create("plane", "t", "ctx", "rec", &descriptor())
@@ -215,12 +266,50 @@ mod tests {
             note: None,
         };
         let updated = store
-            .record_decision(&item.id, entry.clone(), ItemStatus::Dispatched)
+            .decide(&item.id, entry.clone(), ItemStatus::Dispatched)
             .expect("decide");
         assert_eq!(updated.status, ItemStatus::Dispatched);
-        assert_eq!(updated.decision_log.len(), 1);
-        assert!(store
-            .record_decision("dkt-999", entry, ItemStatus::Dismissed)
-            .is_err());
+        assert_eq!(updated.decision_log, vec![entry.clone()]);
+
+        let second = DecisionLogEntry {
+            at: "2026-11-17T00:00:01Z".into(),
+            actor: "shiv".into(),
+            decision: "dismiss".into(),
+            note: None,
+        };
+        let refused = store
+            .decide(&item.id, second, ItemStatus::Dismissed)
+            .expect_err("a decided item must refuse a second decision");
+        match refused {
+            StoreError::AlreadyDecided { id, status } => {
+                assert_eq!(id, item.id);
+                assert_eq!(status, "dispatched");
+            }
+            other => panic!("expected AlreadyDecided, got {other:?}"),
+        }
+        let unchanged = store.get(&item.id).expect("get").expect("item");
+        assert_eq!(unchanged.status, ItemStatus::Dispatched);
+        assert_eq!(unchanged.decision_log, vec![entry]);
+
+        let receipt = DecisionLogEntry {
+            at: "2026-11-17T00:00:02Z".into(),
+            actor: "dispatch".into(),
+            decision: "dispatch_receipt".into(),
+            note: None,
+        };
+        let appended = store
+            .record_decision(&item.id, receipt, ItemStatus::Dispatched)
+            .expect("append path stays available");
+        assert_eq!(appended.decision_log.len(), 2);
+
+        assert!(matches!(
+            store.decide("dkt-999", DecisionLogEntry {
+                at: "2026-11-17T00:00:03Z".into(),
+                actor: "shiv".into(),
+                decision: "approve".into(),
+                note: None,
+            }, ItemStatus::Dismissed),
+            Err(StoreError::NotFound(id)) if id == "dkt-999"
+        ));
     }
 }

@@ -264,7 +264,56 @@ async fn independent_loopback_client_discovers_lists_and_round_trips_docket_tool
         decision["result"]["structuredContent"]["decision_log"][0]["actor"],
         "synthetic-fixture"
     );
-    println!("POST tools/call record_decision => HTTP {decision_status}; {decision}");
+
+    // A second decision on the now-decided item is a tool error and appends
+    // nothing: the guarded store write refuses it atomically.
+    let (repeat_status, _repeat_headers, repeat) = post_json(
+        address,
+        "tools/call",
+        Some("record_decision"),
+        tool_call_params(
+            "record_decision",
+            tool_arguments(json!({
+                "id": item_id,
+                "actor": "synthetic-fixture",
+                "decision": "dismiss"
+            })),
+        ),
+        60,
+    )
+    .await;
+    println!("POST tools/call record_decision (second) => HTTP {repeat_status}; {repeat}");
+    assert_eq!(repeat_status, 200);
+    assert_eq!(repeat["result"]["isError"], true);
+    let refusal = repeat["result"]["content"][0]["text"]
+        .as_str()
+        .expect("refusal text");
+    assert!(
+        refusal.contains(&item_id),
+        "refusal should name the item: {refusal}"
+    );
+    assert!(
+        refusal.contains("dispatched"),
+        "refusal should name the current status: {refusal}"
+    );
+
+    let (after_status, _after_headers, after) = post_json(
+        address,
+        "tools/call",
+        Some("get_item"),
+        tool_call_params("get_item", tool_arguments(json!({ "id": item_id }))),
+        61,
+    )
+    .await;
+    assert_eq!(after_status, 200);
+    assert_eq!(
+        after["result"]["structuredContent"]["decision_log"]
+            .as_array()
+            .expect("decision log")
+            .len(),
+        1
+    );
+    println!("POST tools/call get_item (after refusal) => HTTP {after_status}; {after}");
 
     // A presented Origin is rejected by the transport policy and dispatches
     // nothing.

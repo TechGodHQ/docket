@@ -104,7 +104,7 @@ export interface CreateItemsParams {
 /** Result type declared as `Vec<Item>`. */
 export type CreateItemsResult = Array<Item>;
 
-/** Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).
+/** Append a decision to a pending item's decision log and move its status. An item that is already decided is refused with HTTP 409 naming the item and its current status, and nothing is written; the append-only decision log stays intact. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer.
  */
 export interface RecordDecisionParams {
   id: string;
@@ -215,7 +215,7 @@ export class DocketClient {
     });
   }
 
-  /** Append a decision to the item's decision log and move its status. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer (docket-6).
+  /** Append a decision to a pending item's decision log and move its status. An item that is already decided is refused with HTTP 409 naming the item and its current status, and nothing is written; the append-only decision log stays intact. Docket dispatches nothing here; the declarative action_descriptor is handed to the target worker by the dispatch layer.
  */
   async recordDecision(params: RecordDecisionParams): Promise<RecordDecisionResult> {
     const url = this.makeUrl("/items/" + encodeURIComponent(String(params.id)) + "/decision");

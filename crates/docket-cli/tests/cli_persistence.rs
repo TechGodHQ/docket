@@ -17,6 +17,14 @@ fn run_cli(data_dir: &std::path::Path, args: &[&str]) -> Output {
     output
 }
 
+fn run_cli_expect_failure(data_dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_docket"))
+        .args(args)
+        .env("DOCKET_DATA_DIR", data_dir)
+        .output()
+        .expect("run isolated docket CLI process")
+}
+
 fn output_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("CLI emits JSON")
 }
@@ -93,4 +101,80 @@ fn cli_bulk_cursor_and_stats_surface_the_durable_ledger() {
     assert_eq!(stats["by_status"]["pending"], 2);
     assert_eq!(stats["by_source"]["plane"], 1);
     assert_eq!(stats["by_source"]["telegram"], 1);
+}
+
+#[test]
+fn cli_refuses_a_second_decision_with_nonzero_exit_and_same_text() {
+    let directory = tempdir().expect("isolated fixture home");
+    let created = output_json(&run_cli(
+        directory.path(),
+        &[
+            "create-item",
+            "--source",
+            "synthetic",
+            "--title",
+            "duplicate decision fixture",
+            "--context",
+            "synthetic context only",
+            "--recommendation",
+            "record one fixture decision",
+            "--action-target",
+            "hermes-coding",
+            "--action-operation",
+            "inspect_fixture",
+        ],
+    ));
+    let id = created["id"].as_str().expect("created item ID");
+
+    let first = output_json(&run_cli(
+        directory.path(),
+        &[
+            "record-decision",
+            id,
+            "--actor",
+            "synthetic-fixture",
+            "--decision",
+            "approve",
+        ],
+    ));
+    assert_eq!(first["status"], "dispatched");
+
+    let second = run_cli_expect_failure(
+        directory.path(),
+        &[
+            "record-decision",
+            id,
+            "--actor",
+            "synthetic-fixture",
+            "--decision",
+            "dismiss",
+        ],
+    );
+    assert!(
+        !second.status.success(),
+        "a second decision must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already decided"),
+        "refusal text should reach stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(id),
+        "refusal should name the item: {stderr}"
+    );
+    assert!(
+        stderr.contains("dispatched"),
+        "refusal should name the current status: {stderr}"
+    );
+
+    let reopened = output_json(&run_cli(directory.path(), &["get-item", id]));
+    assert_eq!(
+        reopened["decision_log"]
+            .as_array()
+            .expect("decision log")
+            .len(),
+        1
+    );
+    assert_eq!(reopened["status"], "dispatched");
 }
