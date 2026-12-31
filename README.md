@@ -68,6 +68,20 @@ curl -s "localhost:8951/items?status=pending"
 `POST /items` enforces design law 2: no context, recommendation, or action
 descriptor → the create is rejected as a producer bug.
 
+## Decisions
+
+`POST /items/{id}/decision` — and the generated CLI/MCP equivalents — accept
+a decision only while the item is `pending`. A second decision on a decided
+item is refused with HTTP 409 naming the item and its current status; the MCP
+tool returns an error result and the CLI exits non-zero with the same text,
+and nothing is appended. The status check and the append run inside the store
+transaction (SQLite immediate transaction / in-memory mutex), so two
+concurrent decisions on one pending item cannot both append; the dispatch
+seam's receipt and error entries keep using the unguarded append path.
+
+`new_status` defaults to `dispatched`. A `defer` that should leave the item
+decidable must pass `new_status=pending`.
+
 ## Container (source-only)
 
 The repository ships a source-only container definition. These commands

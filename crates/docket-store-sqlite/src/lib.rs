@@ -6,7 +6,7 @@
 
 use docket_core::types::validate_item;
 use docket_core::{ActionDescriptor, DecisionLogEntry, Item, ItemStatus, ItemStore, StoreError};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -230,27 +230,70 @@ impl ItemStore for SqliteStore {
         if !exists {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        transaction
-            .execute(
-                "INSERT INTO decision_log (item_id, at, actor, decision, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, entry.at, entry.actor, entry.decision, entry.note],
-            )
-            .map_err(backend)?;
-        let changed = transaction
-            .execute(
-                "UPDATE items SET status = ?1 WHERE id = ?2",
-                params![new_status.as_str(), id],
-            )
-            .map_err(backend)?;
-        if changed != 1 {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        let item =
-            load_item(&transaction, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let item = append_decision(&transaction, id, entry, new_status)?;
         transaction.commit().map_err(backend)?;
         Ok(item)
     }
+
+    fn decide(
+        &self,
+        id: &str,
+        entry: DecisionLogEntry,
+        new_status: ItemStatus,
+    ) -> Result<Item, StoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let status: Option<String> = transaction
+            .query_row("SELECT status FROM items WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(backend)?;
+        let Some(status) = status else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
+        let current = parse_status(&status)?;
+        if current != ItemStatus::Pending {
+            return Err(StoreError::AlreadyDecided {
+                id: id.to_string(),
+                status: current.as_str(),
+            });
+        }
+        let item = append_decision(&transaction, id, entry, new_status)?;
+        transaction.commit().map_err(backend)?;
+        Ok(item)
+    }
+}
+
+/// Append one decision-log entry and move the item's status, assuming the
+/// caller already holds the SQLite immediate transaction. The guarded
+/// [`SqliteStore::decide`] checks the current status before calling this;
+/// the unguarded [`SqliteStore::record_decision`] append path does not.
+fn append_decision(
+    transaction: &Transaction<'_>,
+    id: &str,
+    entry: DecisionLogEntry,
+    new_status: ItemStatus,
+) -> Result<Item, StoreError> {
+    transaction
+        .execute(
+            "INSERT INTO decision_log (item_id, at, actor, decision, note)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, entry.at, entry.actor, entry.decision, entry.note],
+        )
+        .map_err(backend)?;
+    let changed = transaction
+        .execute(
+            "UPDATE items SET status = ?1 WHERE id = ?2",
+            params![new_status.as_str(), id],
+        )
+        .map_err(backend)?;
+    if changed != 1 {
+        return Err(StoreError::NotFound(id.to_string()));
+    }
+    load_item(transaction, id)?.ok_or_else(|| StoreError::NotFound(id.to_string()))
 }
 
 fn load_item(connection: &Connection, id: &str) -> Result<Option<Item>, StoreError> {
@@ -425,6 +468,104 @@ mod tests {
         let directory = tempdir().expect("isolated data directory");
         let store = SqliteStore::open(directory.path()).expect("open store");
         assert_store_contract(&store);
+    }
+
+    fn assert_guarded_decide_contract(store: &dyn ItemStore) {
+        let item = store
+            .create(
+                "fixture",
+                "guarded decision",
+                "synthetic context",
+                "inspect",
+                &descriptor(),
+            )
+            .expect("create item");
+        let first = entry("2026-11-26T00:00:00Z", "fixture-actor", "approve");
+        let updated = store
+            .decide(&item.id, first.clone(), ItemStatus::Dispatched)
+            .expect("first decision");
+        assert_eq!(updated.status, ItemStatus::Dispatched);
+        assert_eq!(updated.decision_log, vec![first.clone()]);
+
+        let refused = store
+            .decide(
+                &item.id,
+                entry("2026-11-26T00:00:01Z", "fixture-actor", "dismiss"),
+                ItemStatus::Dismissed,
+            )
+            .expect_err("a decided item must refuse a second decision");
+        match refused {
+            StoreError::AlreadyDecided { id, status } => {
+                assert_eq!(id, item.id);
+                assert_eq!(status, "dispatched");
+            }
+            other => panic!("expected AlreadyDecided, got {other:?}"),
+        }
+        let unchanged = store
+            .get(&item.id)
+            .expect("get after refusal")
+            .expect("item");
+        assert_eq!(unchanged.status, ItemStatus::Dispatched);
+        assert_eq!(unchanged.decision_log, vec![first]);
+
+        // The unguarded append path the dispatch seam uses still works on a
+        // non-pending item.
+        let receipt = entry(
+            "2026-11-26T00:00:02Z",
+            "dispatch-fixture",
+            "dispatch_receipt",
+        );
+        let appended = store
+            .record_decision(&item.id, receipt, ItemStatus::Dispatched)
+            .expect("append path stays available");
+        assert_eq!(appended.decision_log.len(), 2);
+
+        // A defer that leaves the item pending keeps it decidable.
+        let deferred = store
+            .create(
+                "fixture",
+                "deferred decision",
+                "synthetic context",
+                "inspect",
+                &descriptor(),
+            )
+            .expect("create deferred item");
+        store
+            .decide(
+                &deferred.id,
+                entry("2026-11-26T00:00:03Z", "fixture-actor", "defer"),
+                ItemStatus::Pending,
+            )
+            .expect("defer to pending");
+        let reconsidered = store
+            .decide(
+                &deferred.id,
+                entry("2026-11-26T00:00:04Z", "fixture-actor", "approve"),
+                ItemStatus::Dispatched,
+            )
+            .expect("a pending item stays decidable");
+        assert_eq!(reconsidered.decision_log.len(), 2);
+
+        assert!(matches!(
+            store.decide(
+                "dkt-missing",
+                entry("2026-11-26T00:00:05Z", "fixture-actor", "approve"),
+                ItemStatus::Dispatched
+            ),
+            Err(StoreError::NotFound(id)) if id == "dkt-missing"
+        ));
+    }
+
+    #[test]
+    fn in_memory_store_refuses_a_second_decision() {
+        assert_guarded_decide_contract(&InMemoryStore::new());
+    }
+
+    #[test]
+    fn sqlite_store_refuses_a_second_decision() {
+        let directory = tempdir().expect("isolated data directory");
+        let store = SqliteStore::open(directory.path()).expect("open store");
+        assert_guarded_decide_contract(&store);
     }
 
     fn assert_read_snapshot(

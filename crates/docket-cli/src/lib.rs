@@ -86,12 +86,14 @@ fn not_found(id: &str) -> OperationError {
 }
 
 fn store_error(err: StoreError) -> OperationError {
-    match err {
-        StoreError::NotFound(id) => not_found(&id),
-        other => OperationError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: other.to_string(),
-        },
+    let status = match &err {
+        StoreError::NotFound(id) => return not_found(id),
+        StoreError::AlreadyDecided { .. } => StatusCode::CONFLICT,
+        StoreError::Backend(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    OperationError {
+        status,
+        message: err.to_string(),
     }
 }
 
@@ -307,18 +309,18 @@ pub async fn execute_operation(
                 Some(raw) => parse_status(&raw)?,
                 None => ItemStatus::Dispatched,
             };
-            if state.store.get(&id).map_err(store_error)?.is_none() {
-                return Err(not_found(&id));
-            }
             let entry = DecisionLogEntry {
                 at: now_rfc3339(),
                 actor,
                 decision,
                 note,
             };
+            // `decide` is the guarded write: the pending-status check and the
+            // append happen inside one store transaction, so a retried
+            // decision on a decided item is refused atomically with 409.
             let item = state
                 .store
-                .record_decision(&id, entry, new_status)
+                .decide(&id, entry, new_status)
                 .map_err(store_error)?;
             serde_json::to_value(item).map_err(|e| internal_error(format!("serialize failed: {e}")))
         }
@@ -824,6 +826,52 @@ mod tests {
         .expect("decide");
         assert_eq!(value["status"], "dispatched");
         assert_eq!(value["decision_log"][0]["actor"], "shiv");
+    }
+
+    #[tokio::test]
+    async fn second_decision_is_409_and_log_stays_one() {
+        let st = state();
+        let id = seed(&st).await;
+        let first = execute_operation_http(
+            &st,
+            "record_decision",
+            input(
+                &[("id", &id)],
+                &[("actor", "shiv"), ("decision", "approve")],
+            ),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = execute_operation_http(
+            &st,
+            "record_decision",
+            input(
+                &[("id", &id)],
+                &[("actor", "shiv"), ("decision", "dismiss")],
+            ),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(second.into_body(), 1024 * 1024)
+            .await
+            .expect("read refusal body");
+        let body: Value = serde_json::from_slice(&body).expect("refusal body JSON");
+        let message = body["error"].as_str().expect("refusal message");
+        assert!(
+            message.contains(&id),
+            "refusal should name the item: {message}"
+        );
+        assert!(
+            message.contains("dispatched"),
+            "refusal should name the current status: {message}"
+        );
+
+        let item = execute_operation(&st, "get_item", input(&[("id", &id)], &[]))
+            .await
+            .expect("get item");
+        assert_eq!(item["decision_log"].as_array().expect("log").len(), 1);
+        assert_eq!(item["status"], "dispatched");
     }
 
     #[tokio::test]

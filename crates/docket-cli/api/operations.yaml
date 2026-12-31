@@ -152,9 +152,12 @@ operations:
 
   - name: record_decision
     description: >
-      Append a decision to the item's decision log and move its status.
-      Docket dispatches nothing here; the declarative action_descriptor
-      is handed to the target worker by the dispatch layer (docket-6).
+      Append a decision to a pending item's decision log and move its status.
+      An item that is already decided is refused with HTTP 409 naming the
+      item and its current status, and nothing is written; the append-only
+      decision log stays intact. Docket dispatches nothing here; the
+      declarative action_descriptor is handed to the target worker by the
+      dispatch layer.
     method: POST
     path: /items/{id}/decision
     read: false
@@ -181,7 +184,9 @@ operations:
         required: false
         location: query
       - name: new_status
-        description: Resulting status (dispatched or dismissed; defaults to dispatched).
+        description: >-
+          Resulting status (pending, dispatched, or dismissed; defaults to
+          dispatched). Pass pending to keep a deferred item decidable.
         type: string
         required: false
         location: query

@@ -55,6 +55,9 @@ impl From<StoreError> for DispatchError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(id) => Self::ItemNotFound(id),
+            StoreError::AlreadyDecided { id, status } => Self::Store(format!(
+                "item {id} is already decided (current status: {status})"
+            )),
             StoreError::Backend(message) => Self::Store(message),
         }
     }
